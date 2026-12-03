@@ -23,6 +23,36 @@ for (const t in BASE) {
   }
 }
 
+// NES (Nintendo Rotation System): offsets from the pivot, y down. Index 0 is the spawn
+// orientation, each next index is one clockwise turn. No wall kicks.
+const NROT = {
+  I: [[[-2, 0], [-1, 0], [0, 0], [1, 0]], [[0, -2], [0, -1], [0, 0], [0, 1]]],
+  O: [[[-1, 0], [0, 0], [-1, 1], [0, 1]]],
+  S: [[[0, 0], [1, 0], [-1, 1], [0, 1]], [[0, -1], [0, 0], [1, 0], [1, 1]]],
+  Z: [[[-1, 0], [0, 0], [0, 1], [1, 1]], [[1, -1], [0, 0], [1, 0], [0, 1]]],
+  T: [[[-1, 0], [0, 0], [1, 0], [0, 1]]],
+  J: [[[-1, 0], [0, 0], [1, 0], [1, 1]]],
+  L: [[[-1, 0], [0, 0], [1, 0], [-1, 1]]],
+};
+for (const t in NROT) {
+  const r = NROT[t];
+  if (r.length === 1 && t !== 'O') for (let i = 1; i < 4; i++) r.push(r[i - 1].map(([x, y]) => [-y, x]));
+  while (r.length < 4) r.push(r[r.length - (t === 'O' ? 1 : 2)]);
+}
+const NES_FRAME = 1000 / 60.0988;
+const NES_GRAV = [48, 43, 38, 33, 28, 23, 18, 13, 8, 6, 5, 5, 5, 4, 4, 4, 3, 3, 3];
+const nesGravity = L => L < 19 ? NES_GRAV[L] : L < 29 ? 2 : 1;
+const NES_SCORE = [0, 40, 100, 300, 1200];
+// NES randomizer: roll 0-7; on the dummy 7 or a repeat of the previous piece, roll 0-7 again,
+// add the previous piece's spawn orientation ID and take it mod 7 (a repeat can still happen)
+const NES_TYPES = 'TJZOSLI';
+const NES_SPAWN_ID = { T: 2, J: 7, Z: 8, O: 10, S: 11, L: 14, I: 18 };
+function nesRoll(prev) {
+  let i = Math.floor(Math.random() * 8);
+  if (i === 7 || NES_TYPES[i] === prev) i = (Math.floor(Math.random() * 8) + (NES_SPAWN_ID[prev] || 0)) % 7;
+  return NES_TYPES[i];
+}
+
 // SRS kick tables, [dx, dy] with y pointing up. Keys are "from"+"to" rotation states.
 const KICKS = {
   JLSTZ: {
@@ -113,12 +143,15 @@ function newGame(m) {
   G = {
     board: Array.from({ length: ROWS }, emptyRow),
     queue: [], piece: null, hold: null, holdUsed: false,
-    time: 0, score: 0, lines: 0, level: 1, pieces: 0,
+    time: 0, score: 0, lines: 0, level: m === 'nes' ? 0 : 1, pieces: 0,
     combo: -1, b2b: false,
     gravAcc: 0, lockT: 0, resets: 0, lowest: 0, lastRot: false, kick: 0,
     dasDir: 0, dasTime: 0, arrTime: 0, dasCharged: false,
     cd: 3000,
+    // NES mode: frame clock, fall timer, soft drop timer and points, entry delay, DAS counter
+    frameAcc: 0, fall: 0, sdT: 0, push: 0, are: 0, das: 0, dasNew: 0,
   };
+  $('hold').parentElement.style.display = m === 'nes' ? 'none' : '';
   flashes = [];
   undoStack = [];
   fillQueue();
@@ -129,11 +162,15 @@ function newGame(m) {
   state = 'countdown';
   // keys already held when the round starts count for DAS
   const l = isDown('left'), r = isDown('right');
-  if (l || r) { G.dasDir = r && !l ? 1 : -1; G.dasCharged = false; }
+  if (l || r) { G.dasDir = r && !l ? 1 : -1; G.dasCharged = false; G.dasNew = G.dasDir; }
   updateHUD();
 }
 
 function fillQueue() {
+  if (mode === 'nes') {
+    while (G.queue.length < 2) G.queue.push(nesRoll(G.queue[G.queue.length - 1]));
+    return;
+  }
   while (G.queue.length < 14) {
     const bag = [...'IJLOSTZ'];
     for (let i = bag.length - 1; i > 0; i--) {
@@ -145,7 +182,8 @@ function fillQueue() {
 }
 
 // ---------- piece helpers ----------
-const cellsOf = p => ROT[p.type][p.rot].map(([x, y]) => [p.x + x, p.y + y]);
+const rotTable = () => mode === 'nes' ? NROT : ROT;
+const cellsOf = p => rotTable()[p.type][p.rot].map(([x, y]) => [p.x + x, p.y + y]);
 function collides(p) {
   for (const [x, y] of cellsOf(p)) {
     if (x < 0 || x >= COLS || y >= ROWS || (y >= 0 && G.board[y][x])) return true;
@@ -155,6 +193,13 @@ function collides(p) {
 const grounded = () => collides({ ...G.piece, y: G.piece.y + 1 });
 
 function spawn(type) {
+  if (mode === 'nes') {
+    // pivot at column 5 of the top visible row, fall timer restarts
+    G.piece = { type, rot: 0, x: 5, y: VIS };
+    G.fall = 0;
+    if (collides(G.piece)) endGame(false);
+    return;
+  }
   G.piece = { type, rot: 0, x: 3, y: 19 };
   G.lastRot = false; G.kick = 0; G.lockT = 0; G.resets = 0; G.gravAcc = 0;
   if (collides(G.piece)) { endGame(false); return; }
@@ -188,6 +233,11 @@ function rotate(delta) {
   const p = G.piece;
   if (p.type === 'O') return;
   const to = (p.rot + delta) % 4;
+  if (mode === 'nes') {
+    const np = { ...p, rot: to };
+    if (!collides(np)) G.piece = np;
+    return;
+  }
   const table = delta === 2 ? KICKS.R180 : (p.type === 'I' ? KICKS.I : KICKS.JLSTZ);
   const kicks = table['' + p.rot + to];
   for (let i = 0; i < kicks.length; i++) {
@@ -264,7 +314,7 @@ function lock() {
   if (mode === 'zen') snapshot();
   const p = G.piece;
   const cells = cellsOf(p);
-  const spin = p.type === 'T' && G.lastRot ? detectSpin(p) : 'none';
+  const spin = mode !== 'nes' && p.type === 'T' && G.lastRot ? detectSpin(p) : 'none';
   for (const [x, y] of cells) G.board[y][x] = p.type;
   G.pieces++;
   const lockOut = cells.every(([, y]) => y < VIS);
@@ -285,31 +335,44 @@ function lock() {
   if (spin !== 'none') lines.push(`T-SPIN${spin === 'mini' ? ' MINI' : ''}${n ? ' ' + LINE_NAMES[n] : ''}`);
   else if (n) lines.push(LINE_NAMES[n]);
 
-  if (spin === 'full') pts = SCORE_FULL[n];
-  else if (spin === 'mini') pts = SCORE_MINI[n];
-  else pts = SCORE_NONE[n];
-  pts *= G.level;
-
-  if (n) {
-    if (difficult && G.b2b) { pts = Math.floor(pts * 1.5); lines.push('BACK-TO-BACK'); }
-    G.b2b = difficult ? true : false;
-    G.combo++;
-    if (G.combo > 0) { pts += 50 * G.combo * G.level; lines.push(`${G.combo} COMBO`); }
+  if (mode === 'nes') {
+    // line clears scale with level + 1; soft drop adds 1 per row pushed down
+    pts = NES_SCORE[n] * (G.level + 1) + G.push;
+    G.push = 0;
   } else {
-    G.combo = -1;
-  }
+    if (spin === 'full') pts = SCORE_FULL[n];
+    else if (spin === 'mini') pts = SCORE_MINI[n];
+    else pts = SCORE_NONE[n];
+    pts *= G.level;
 
-  const pc = n > 0 && G.board.every(r => r.every(c => !c));
-  if (pc) { pts += 3500 * G.level; lines.push('ALL CLEAR'); }
+    if (n) {
+      if (difficult && G.b2b) { pts = Math.floor(pts * 1.5); lines.push('BACK-TO-BACK'); }
+      G.b2b = difficult ? true : false;
+      G.combo++;
+      if (G.combo > 0) { pts += 50 * G.combo * G.level; lines.push(`${G.combo} COMBO`); }
+    } else {
+      G.combo = -1;
+    }
+
+    const pc = n > 0 && G.board.every(r => r.every(c => !c));
+    if (pc) { pts += 3500 * G.level; lines.push('ALL CLEAR'); }
+  }
   G.score += pts;
   G.lines += n;
-  if (mode !== 'sprint') G.level = 1 + Math.floor(G.lines / 10);
+  if (mode === 'nes') G.level = Math.floor(G.lines / 10);
+  else if (mode !== 'sprint') G.level = 1 + Math.floor(G.lines / 10);
 
   if (lines.length) popup(lines);
   G.piece = null;
 
   if (mode === 'sprint' && G.lines >= 40) { endGame(true); return; }
   if (lockOut && !n) { endGame(false); return; }
+  if (mode === 'nes') {
+    // entry delay: 10 frames in the bottom two rows, +2 per 4 rows higher, plus the line clear animation
+    const h = ROWS - 1 - p.y;
+    G.are = 10 + 2 * Math.min(4, Math.floor((h + 2) / 4)) + (n ? 18 : 0);
+    return;
+  }
   nextPiece();
 }
 
@@ -341,9 +404,9 @@ function endGame(win) {
       title = 'TOPPED OUT';
       body = `${G.lines} / 40 lines<br>${fmtTime(G.time)}`;
     }
-  } else if (mode === 'blitz') {
-    if (!pb.blitz || G.score > pb.blitz) { pb.blitz = G.score; newPB = true; }
-    title = win ? 'TIME!' : 'TOPPED OUT';
+  } else if (mode === 'blitz' || mode === 'nes') {
+    if (!pb[mode] || G.score > pb[mode]) { pb[mode] = G.score; newPB = true; }
+    title = win ? 'TIME!' : mode === 'nes' ? 'GAME OVER' : 'TOPPED OUT';
     body = `<b>${G.score.toLocaleString()}</b><br>${G.lines} lines · level ${G.level} · ${pps} PPS`;
   } else {
     title = 'TOPPED OUT';
@@ -363,7 +426,8 @@ function showMenu() {
   const pb = loadPB();
   $('pbs').innerHTML =
     (pb.sprint ? `40 LINES best: ${fmtTime(pb.sprint)}<br>` : '') +
-    (pb.blitz ? `BLITZ best: ${pb.blitz.toLocaleString()}` : '');
+    (pb.blitz ? `BLITZ best: ${pb.blitz.toLocaleString()}<br>` : '') +
+    (pb.nes ? `NES best: ${pb.nes.toLocaleString()}` : '');
   showOverlay('menu');
 }
 
@@ -383,14 +447,14 @@ function actionsFor(code) {
 }
 
 function pressDir(dir) {
-  G.dasDir = dir; G.dasTime = 0; G.arrTime = 0; G.dasCharged = false;
-  if (state === 'play' && G.piece) tryMove(dir, 0, true);
+  G.dasDir = dir; G.dasTime = 0; G.arrTime = 0; G.dasCharged = false; G.dasNew = dir;
+  if (state === 'play' && G.piece && mode !== 'nes') tryMove(dir, 0, true);
 }
 
 function releaseDir(dir) {
   if (G.dasDir !== dir) return;
   const other = dir === -1 ? isDown('right') : isDown('left');
-  if (other) { G.dasDir = -dir; G.dasTime = 0; G.arrTime = 0; G.dasCharged = false; }
+  if (other) { G.dasDir = -dir; G.dasTime = 0; G.arrTime = 0; G.dasCharged = false; G.dasNew = G.dasDir; }
   else G.dasDir = 0;
 }
 
@@ -424,6 +488,7 @@ addEventListener('keydown', e => {
     else if (state === 'play' && G.piece) {
       if (a === 'cw') rotate(1);
       else if (a === 'ccw') rotate(3);
+      else if (mode === 'nes') continue; // NES has no 180 rotation, hold or hard drop
       else if (a === 'r180') rotate(2);
       else if (a === 'hold') doHold();
       else if (a === 'hardDrop') hardDrop();
@@ -452,7 +517,9 @@ function update(dt) {
     if (G.cd <= 0) { state = 'play'; nextPiece(); }
     return;
   }
-  if (state !== 'play' || !G.piece) return;
+  if (state !== 'play') return;
+  if (mode === 'nes') { updateNES(dt); return; }
+  if (!G.piece) return;
 
   G.time += dt;
   if (mode === 'blitz' && G.time >= 120000) { G.time = 120000; endGame(true); return; }
@@ -499,6 +566,46 @@ function update(dt) {
   updateHUD();
 }
 
+// NES mode runs on the console's 60.0988 Hz frame clock
+function updateNES(dt) {
+  G.time += dt;
+  G.frameAcc += dt;
+  while (G.frameAcc >= NES_FRAME && state === 'play') {
+    G.frameAcc -= NES_FRAME;
+    nesFrame();
+  }
+  for (const f of flashes) f.t += dt;
+  flashes = flashes.filter(f => f.t < 250);
+  updateHUD();
+}
+
+function nesFrame() {
+  if (!G.piece) {
+    if (--G.are <= 0) nextPiece();
+    return;
+  }
+  const l = isDown('left'), r = isDown('right'), d = isDown('softDrop');
+
+  // shift: move on press, then after 16 frames every 6 frames; ignored while down is held.
+  // A blocked shift leaves DAS fully charged.
+  if (!d) {
+    if (G.dasNew) { const dir = G.dasNew; G.dasNew = 0; G.das = 0; if (!tryMove(dir, 0)) G.das = 16; }
+    else if (G.dasDir && ++G.das >= 16) { G.das = 10; if (!tryMove(G.dasDir, 0)) G.das = 16; }
+  }
+
+  // drop: soft drop (down alone) moves 1 row per 2 frames; gravity by level.
+  // The piece locks as soon as a drop is blocked (no lock delay).
+  let drop = false, soft = false;
+  if (d && !l && !r) { if (++G.sdT >= 2) { G.sdT = 0; drop = soft = true; } }
+  else { G.sdT = 0; G.push = 0; }
+  if (++G.fall >= nesGravity(G.level)) drop = true;
+  if (drop) {
+    G.fall = 0;
+    if (tryMove(0, 1)) { if (soft) G.push++; }
+    else lock();
+  }
+}
+
 // ---------- rendering ----------
 function drawCell(ctx, x, y, color, size, alpha = 1) {
   ctx.globalAlpha = alpha;
@@ -534,7 +641,7 @@ function render() {
     }
   if (G.piece && state === 'play') {
     const p = G.piece;
-    if (settings.ghost) {
+    if (settings.ghost && mode !== 'nes') {
       const gy = ghostY();
       for (const [x, y] of cellsOf({ ...p, y: gy })) if (y >= VIS) drawCell(c, x * CELL, (y - VIS) * CELL, COLORS[p.type], CELL, .28);
     }
@@ -546,14 +653,14 @@ function render() {
     c.fillRect(0, (f.row - VIS) * CELL, 300, CELL);
   }
   drawMini(holdCtx, 120, 90, G.hold ? [G.hold] : [], G.holdUsed);
-  drawMini(nextCtx, 120, 330, G.queue.slice(0, 5), false);
+  drawMini(nextCtx, 120, 330, G.queue.slice(0, mode === 'nes' ? 1 : 5), false);
 }
 
 function drawMini(ctx, w, h, types, dim) {
   ctx.clearRect(0, 0, w, h);
   const s = 22, slot = 66;
   types.forEach((t, i) => {
-    const cells = ROT[t][0];
+    const cells = rotTable()[t][0];
     const xs = cells.map(c => c[0]), ys = cells.map(c => c[1]);
     const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
     const ox = (w - (maxX - minX + 1) * s) / 2 - minX * s;
