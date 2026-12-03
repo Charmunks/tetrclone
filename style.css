@@ -42,9 +42,11 @@ button.alt { background: transparent; }
 .sliders { width: 100%; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .sliders label { display: flex; flex-direction: column; gap: 2px; }
 .sliders label span { color: var(--accent); float: right; }
-.startlvl { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; font-size: 12px; letter-spacing: .1em; color: var(--muted2); }
-.startlvl span { color: var(--accent); font-weight: 700; }
-.startlvl input { width: 100%; margin: 2px 0 0; }
+.startlvl { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; font-size: 12px; letter-spacing: .1em; color: var(--muted2); }
+.startlvl b { min-width: 40px; padding: 2px 8px; border: 1px solid var(--accent); border-radius: 6px; text-align: center; font-size: 20px; letter-spacing: 0; color: var(--accent); font-variant-numeric: tabular-nums; }
+.startlvl input { width: 100%; margin: 4px 0 0; accent-color: var(--accent); }
+.startlvl input ~ span { font-size: 10px; color: var(--muted); }
+button .nesLevelV { color: var(--accent); font-weight: 700; }
 .sliders label.chk { flex-direction: row; align-items: center; gap: 8px; }
 #keys { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 12px; align-items: center; }
 #keys button { padding: 4px; font-size: 11px; letter-spacing: 0; }

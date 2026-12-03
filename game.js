@@ -695,18 +695,21 @@ function frame(t) {
 
 // ---------- menu / settings UI ----------
 document.querySelectorAll('#menu [data-mode]').forEach(b => b.onclick = () => newGame(b.dataset.mode));
-$('nesLevel').value = settings.nesLevel;
-$('nesLevelV').textContent = settings.nesLevel;
+function showNesLevel() {
+  $('nesLevel').value = settings.nesLevel;
+  document.querySelectorAll('.nesLevelV').forEach(e => e.textContent = settings.nesLevel);
+}
+showNesLevel();
 $('nesLevel').oninput = () => {
   settings.nesLevel = +$('nesLevel').value;
-  $('nesLevelV').textContent = settings.nesLevel;
+  showNesLevel();
   saveSettings();
 };
 $('resRetry').onclick = () => newGame(mode);
 $('resMenu').onclick = showMenu;
 $('openSettings').onclick = () => { syncSettingsUI(); showOverlay('settings'); };
 $('closeSettings').onclick = showMenu;
-$('resetSettings').onclick = () => { settings = structuredClone(DEFAULTS); saveSettings(); applyTheme(); syncSettingsUI(); };
+$('resetSettings').onclick = () => { settings = structuredClone(DEFAULTS); saveSettings(); applyTheme(); syncSettingsUI(); showNesLevel(); };
 
 function syncSettingsUI() {
   for (const k of ['das', 'arr', 'sdf']) {
