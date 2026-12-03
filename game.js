@@ -89,7 +89,7 @@ const ACTIONS = [
   ['cw', 'Rotate CW'], ['ccw', 'Rotate CCW'], ['r180', 'Rotate 180'], ['hold', 'Hold'],
 ];
 const DEFAULTS = {
-  das: 167, arr: 33, sdf: 6, ghost: true, grid: true, light: false,
+  das: 167, arr: 33, sdf: 6, ghost: true, grid: true, light: false, nesLevel: 0,
   keys: {
     left: ['ArrowLeft'], right: ['ArrowRight'], softDrop: ['ArrowDown'], hardDrop: ['Space'],
     cw: ['ArrowUp', 'KeyX'], ccw: ['KeyZ'], r180: ['KeyA'], hold: ['KeyC', 'ShiftLeft', 'ShiftRight'],
@@ -143,7 +143,8 @@ function newGame(m) {
   G = {
     board: Array.from({ length: ROWS }, emptyRow),
     queue: [], piece: null, hold: null, holdUsed: false,
-    time: 0, score: 0, lines: 0, level: m === 'nes' ? 0 : 1, pieces: 0,
+    time: 0, score: 0, lines: 0, level: m === 'nes' ? settings.nesLevel : 1, pieces: 0,
+    start: settings.nesLevel,
     combo: -1, b2b: false,
     gravAcc: 0, lockT: 0, resets: 0, lowest: 0, lastRot: false, kick: 0,
     dasDir: 0, dasTime: 0, arrTime: 0, dasCharged: false,
@@ -359,7 +360,11 @@ function lock() {
   }
   G.score += pts;
   G.lines += n;
-  if (mode === 'nes') G.level = Math.floor(G.lines / 10);
+  if (mode === 'nes') {
+    // the first level up comes after min(start*10+10, max(100, start*10-50)) lines, then every 10
+    const first = Math.min(G.start * 10 + 10, Math.max(100, G.start * 10 - 50));
+    G.level = G.lines < first ? G.start : G.start + 1 + Math.floor((G.lines - first) / 10);
+  }
   else if (mode !== 'sprint') G.level = 1 + Math.floor(G.lines / 10);
 
   if (lines.length) popup(lines);
@@ -690,6 +695,13 @@ function frame(t) {
 
 // ---------- menu / settings UI ----------
 document.querySelectorAll('#menu [data-mode]').forEach(b => b.onclick = () => newGame(b.dataset.mode));
+$('nesLevel').value = settings.nesLevel;
+$('nesLevelV').textContent = settings.nesLevel;
+$('nesLevel').oninput = () => {
+  settings.nesLevel = +$('nesLevel').value;
+  $('nesLevelV').textContent = settings.nesLevel;
+  saveSettings();
+};
 $('resRetry').onclick = () => newGame(mode);
 $('resMenu').onclick = showMenu;
 $('openSettings').onclick = () => { syncSettingsUI(); showOverlay('settings'); };
