@@ -151,6 +151,7 @@ function newGame(m) {
     cd: 3000,
     // NES mode: frame clock, fall timer, soft drop timer and points, entry delay, DAS counter
     frameAcc: 0, fall: 0, sdT: 0, push: 0, are: 0, das: 0, dasNew: 0,
+    rec: m === 'sprint' ? [] : null, // per-frame snapshots for the replay video
   };
   $('hold').parentElement.style.display = m === 'nes' ? 'none' : '';
   flashes = [];
@@ -419,6 +420,12 @@ function endGame(win) {
   }
   if (newPB) { body += '<br>NEW PERSONAL BEST!'; savePB(pb); }
   G.piece = null;
+  lastReplay = null;
+  if (mode === 'sprint' && win && G.rec && G.time < REPLAY_MAX_MS && canReplay) {
+    recordFrame();
+    lastReplay = G.rec;
+  }
+  $('resReplay').style.display = lastReplay ? '' : 'none';
   $('resTitle').textContent = title;
   $('resBody').innerHTML = body;
   showOverlay('result');
@@ -625,8 +632,31 @@ function drawCell(ctx, x, y, color, size, alpha = 1) {
   ctx.globalAlpha = 1;
 }
 
+// what the board and side panels show right now
+function viewOf() {
+  const p = G.piece && state === 'play' ? G.piece : null;
+  return {
+    board: G.board,
+    piece: p && {
+      type: p.type, cells: cellsOf(p),
+      ghost: settings.ghost && mode !== 'nes' ? cellsOf({ ...p, y: ghostY() }) : null,
+    },
+    flashes: flashes.map(f => ({ ...f })),
+    hold: G.hold, holdUsed: G.holdUsed, queue: G.queue.slice(0, mode === 'nes' ? 1 : 5),
+  };
+}
+
 function render() {
-  const c = boardCtx;
+  const v = G && viewOf();
+  drawBoard(boardCtx, v);
+  if (!v) return;
+  holdCtx.clearRect(0, 0, 120, 90);
+  nextCtx.clearRect(0, 0, 120, 330);
+  drawMini(holdCtx, 120, 90, v.hold ? [v.hold] : [], v.holdUsed);
+  drawMini(nextCtx, 120, 330, v.queue, false);
+}
+
+function drawBoard(c, v) {
   c.clearRect(0, 0, 300, 600);
   c.fillStyle = boardBgColor;
   c.fillRect(0, 0, 300, 600);
@@ -638,34 +668,28 @@ function render() {
     for (let i = 1; i < VIS; i++) { c.moveTo(0, i * CELL + .5); c.lineTo(300, i * CELL + .5); }
     c.stroke();
   }
-  if (!G) return;
+  if (!v) return;
   for (let y = VIS; y < ROWS; y++)
     for (let x = 0; x < COLS; x++) {
-      const v = G.board[y][x];
-      if (v) drawCell(c, x * CELL, (y - VIS) * CELL, COLORS[v], CELL);
+      const t = v.board[y][x];
+      if (t) drawCell(c, x * CELL, (y - VIS) * CELL, COLORS[t], CELL);
     }
-  if (G.piece && state === 'play') {
-    const p = G.piece;
-    if (settings.ghost && mode !== 'nes') {
-      const gy = ghostY();
-      for (const [x, y] of cellsOf({ ...p, y: gy })) if (y >= VIS) drawCell(c, x * CELL, (y - VIS) * CELL, COLORS[p.type], CELL, .28);
-    }
-    for (const [x, y] of cellsOf(p)) if (y >= VIS) drawCell(c, x * CELL, (y - VIS) * CELL, COLORS[p.type], CELL);
+  const p = v.piece;
+  if (p) {
+    if (p.ghost) for (const [x, y] of p.ghost) if (y >= VIS) drawCell(c, x * CELL, (y - VIS) * CELL, COLORS[p.type], CELL, .28);
+    for (const [x, y] of p.cells) if (y >= VIS) drawCell(c, x * CELL, (y - VIS) * CELL, COLORS[p.type], CELL);
   }
-  for (const f of flashes) {
+  for (const f of v.flashes) {
     if (f.row < VIS) continue;
     c.fillStyle = `rgba(255,255,255,${0.7 * (1 - f.t / 250)})`;
     c.fillRect(0, (f.row - VIS) * CELL, 300, CELL);
   }
-  drawMini(holdCtx, 120, 90, G.hold ? [G.hold] : [], G.holdUsed);
-  drawMini(nextCtx, 120, 330, G.queue.slice(0, mode === 'nes' ? 1 : 5), false);
 }
 
-function drawMini(ctx, w, h, types, dim) {
-  ctx.clearRect(0, 0, w, h);
+function drawMini(ctx, w, h, types, dim, table = rotTable()) {
   const s = 22, slot = 66;
   types.forEach((t, i) => {
-    const cells = rotTable()[t][0];
+    const cells = table[t][0];
     const xs = cells.map(c => c[0]), ys = cells.map(c => c[1]);
     const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
     const ox = (w - (maxX - minX + 1) * s) / 2 - minX * s;
@@ -689,9 +713,205 @@ function frame(t) {
   const dt = Math.min(t - last, 100);
   last = t;
   if (G) update(dt);
+  if (G && G.rec && state === 'play') recordFrame();
   render();
   requestAnimationFrame(frame);
 }
+
+// ---------- replay video ----------
+// A 40 lines run records what was on screen every frame; a finish under REPLAY_MAX_MS can be
+// downloaded as a video, made by drawing the frames again on a hidden canvas.
+const REPLAY_MAX_MS = 60000;
+const REPLAY_HOLD_MS = 2500; // final screen shown at the end of the video
+const RW = 644, RH = 644, REPLAY_FPS = 60;
+const replayMime = typeof MediaRecorder === 'undefined' ? null :
+  ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+const canReplay = !!replayMime || typeof VideoEncoder !== 'undefined';
+let lastReplay = null;
+let exporting = false;
+
+function recordFrame() {
+  if (G.time >= REPLAY_MAX_MS) { G.rec = null; return; }
+  const v = viewOf();
+  const prev = G.rec[G.rec.length - 1];
+  // the board only changes when a piece locks, so frames between locks share one copy
+  v.board = prev && prev.ver === G.pieces ? prev.board : G.board.map(r => r.slice());
+  v.ver = G.pieces;
+  v.time = G.time; v.lines = G.lines; v.pieces = G.pieces;
+  G.rec.push(v);
+}
+
+function drawReplayFrame(ctx, f, done) {
+  const cs = getComputedStyle(document.documentElement);
+  const css = k => cs.getPropertyValue(k).trim();
+  ctx.fillStyle = css('--bg');
+  ctx.fillRect(0, 0, RW, RH);
+  const panel = (x, y, w, h, title) => {
+    ctx.fillStyle = css('--panel');
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = css('--border');
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + .5, y + .5, w - 1, h - 1);
+    if (title) {
+      ctx.fillStyle = css('--muted');
+      ctx.font = '600 11px "Segoe UI", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(title, x + w / 2, y + 20);
+    }
+  };
+
+  // hold and next
+  panel(20, 20, 136, 124, 'HOLD');
+  ctx.save(); ctx.translate(28, 46);
+  drawMini(ctx, 120, 90, f.hold ? [f.hold] : [], f.holdUsed, ROT);
+  ctx.restore();
+  panel(488, 20, 136, 364, 'NEXT');
+  ctx.save(); ctx.translate(496, 46);
+  drawMini(ctx, 120, 330, f.queue, false, ROT);
+  ctx.restore();
+
+  // stats
+  const pps = f.time > 0 ? f.pieces / (f.time / 1000) : 0;
+  panel(20, 156, 136, 208);
+  ctx.textAlign = 'right';
+  [['TIME', fmtTime(f.time), 24], ['LINES LEFT', Math.max(0, 40 - f.lines), 20],
+   ['PIECES', f.pieces, 20], ['PPS', pps.toFixed(2), 20]].forEach(([label, val, size], i) => {
+    const y = 180 + i * 48;
+    ctx.fillStyle = css('--muted');
+    ctx.font = '10px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(label, 148, y);
+    ctx.fillStyle = css('--text');
+    ctx.font = `${size}px "Segoe UI", system-ui, sans-serif`;
+    ctx.fillText(String(val), 148, y + size + 2);
+  });
+  ctx.fillStyle = css('--muted');
+  ctx.font = '600 12px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText('TETR CLONE · 40 LINES', 624, 404);
+
+  // board
+  ctx.fillStyle = css('--boardborder');
+  ctx.fillRect(170, 20, 304, 604);
+  ctx.save(); ctx.translate(172, 22);
+  drawBoard(ctx, f);
+  if (done) {
+    ctx.fillStyle = css('--overlay');
+    ctx.fillRect(0, 0, 300, 600);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = css('--text');
+    ctx.font = '700 20px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText('40 LINES COMPLETE', 150, 270);
+    ctx.fillStyle = css('--yellow');
+    ctx.font = '700 38px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(fmtTime(f.time), 150, 320);
+    ctx.fillStyle = css('--text');
+    ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+    ctx.fillText(`${f.pieces} pieces · ${pps.toFixed(2)} PPS`, 150, 350);
+  }
+  ctx.restore();
+}
+
+// Fast path: draw each frame and hand it to the browser's video encoder with its own timestamp,
+// so the export runs as fast as the encoder allows and keeps going in a background tab.
+const AVC_CODECS = ['avc1.640028', 'avc1.4d0028', 'avc1.42001f'];
+async function webCodecsConfig() {
+  if (typeof VideoEncoder === 'undefined' || typeof Mp4Muxer === 'undefined') return null;
+  for (const codec of AVC_CODECS) {
+    const cfg = { codec, width: RW, height: RH, bitrate: 8e6, framerate: REPLAY_FPS, avc: { format: 'avc' } };
+    try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) return cfg; } catch (e) {}
+  }
+  return null;
+}
+
+async function encodeFast(rec, ctx, cfg, end, progress) {
+  const muxer = new Mp4Muxer.Muxer({
+    target: new Mp4Muxer.ArrayBufferTarget(),
+    video: { codec: 'avc', width: RW, height: RH, frameRate: REPLAY_FPS },
+    fastStart: 'in-memory',
+  });
+  let err = null;
+  const enc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => { err = e; } });
+  enc.configure(cfg);
+  const n = Math.ceil((end + REPLAY_HOLD_MS) / 1000 * REPLAY_FPS), us = 1e6 / REPLAY_FPS;
+  for (let k = 0, i = 0; k <= n; k++) {
+    const t = k * 1000 / REPLAY_FPS;
+    while (i < rec.length - 1 && rec[i + 1].time <= t) i++;
+    drawReplayFrame(ctx, rec[i], t >= end);
+    const vf = new VideoFrame(ctx.canvas, { timestamp: Math.round(k * us), duration: Math.round(us) });
+    enc.encode(vf, { keyFrame: k % (REPLAY_FPS * 2) === 0 });
+    vf.close();
+    // flushing every half second bounds memory and lets the page update the progress label
+    if (k % 30 === 29) { await enc.flush(); if (err) throw err; progress(k / n); }
+  }
+  await enc.flush();
+  if (err) throw err;
+  enc.close();
+  muxer.finalize();
+  return new Blob([muxer.target.buffer], { type: 'video/mp4' });
+}
+
+// Fallback: play the replay on the canvas in real time and record it. Needs the tab visible.
+function recordRealtime(rec, ctx, end, progress) {
+  return new Promise(resolve => {
+    drawReplayFrame(ctx, rec[0], false);
+    const mr = new MediaRecorder(ctx.canvas.captureStream(REPLAY_FPS), { mimeType: replayMime, videoBitsPerSecond: 8e6 });
+    const chunks = [];
+    mr.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    // A hidden tab gets no animation frames while the recorder keeps running, which would freeze
+    // the video on one frame. Pause the recorder while hidden, and advance the replay clock only by
+    // the time between drawn frames (capped) so it never jumps ahead after a stall.
+    const onVis = () => {
+      if (document.hidden && mr.state === 'recording') mr.pause();
+      else if (!document.hidden && mr.state === 'paused') mr.resume();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    mr.onstop = () => {
+      document.removeEventListener('visibilitychange', onVis);
+      resolve(new Blob(chunks, { type: replayMime.split(';')[0] }));
+    };
+    mr.start();
+    const total = end + REPLAY_HOLD_MS;
+    let prev = performance.now(), t = 0, i = 0;
+    const step = now => {
+      t += Math.min(Math.max(0, now - prev), 100);
+      prev = now;
+      while (i < rec.length - 1 && rec[i + 1].time <= t) i++;
+      drawReplayFrame(ctx, rec[i], t >= end);
+      progress(t / total, ' · keep this tab open');
+      if (t < total) requestAnimationFrame(step);
+      else mr.stop();
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+async function exportReplay(rec) {
+  if (exporting || !rec) return;
+  exporting = true;
+  const label = $('resReplay').querySelector('small');
+  const progress = (p, note = '') => { label.textContent = `Rendering ${Math.min(99, Math.floor(p * 100))}%${note}`; };
+  const cv = document.createElement('canvas');
+  cv.width = RW; cv.height = RH;
+  const ctx = cv.getContext('2d');
+  const end = rec[rec.length - 1].time;
+  progress(0);
+  let blob = null;
+  const cfg = await webCodecsConfig();
+  if (cfg) {
+    try { blob = await encodeFast(rec, ctx, cfg, end, progress); }
+    catch (e) { console.error('WebCodecs replay export failed', e); }
+  }
+  if (!blob && replayMime) blob = await recordRealtime(rec, ctx, end, progress);
+  if (blob) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `tetrclone-40l-${fmtTime(end).replace(/[:.]/g, '-')}.${blob.type.includes('mp4') ? 'mp4' : 'webm'}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  label.textContent = blob ? 'Video of this run' : 'Export failed in this browser';
+  exporting = false;
+}
+$('resReplay').onclick = () => exportReplay(lastReplay);
 
 // ---------- menu / settings UI ----------
 document.querySelectorAll('#menu [data-mode]').forEach(b => b.onclick = () => newGame(b.dataset.mode));
