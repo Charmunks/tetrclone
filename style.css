@@ -17,6 +17,9 @@ body { display: flex; align-items: center; justify-content: center; }
 .stat .label { font-size: 10px; letter-spacing: .15em; color: var(--muted); }
 .stat span:last-child { font-size: 20px; font-variant-numeric: tabular-nums; }
 .stat.big span:last-child { font-size: 24px; }
+#speed { font-size: 20px; font-variant-numeric: tabular-nums; }
+.climbbar { height: 4px; margin-top: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+.climbbar i { display: block; height: 100%; width: 0; background: var(--accent); }
 #action { min-height: 90px; width: 100%; text-align: right; font-weight: 700; line-height: 1.25; }
 #action .a1 { font-size: 15px; color: var(--text); }
 #action .a2 { font-size: 13px; color: var(--yellow); }

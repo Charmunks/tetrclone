@@ -2,7 +2,7 @@
 
 // ---------- constants ----------
 const COLS = 10, ROWS = 40, VIS = 20, CELL = 30;
-const COLORS = { I: '#42afe1', J: '#3b6fd8', L: '#f38927', O: '#f6d03c', S: '#51b84d', T: '#b94bc6', Z: '#eb4f65' };
+const COLORS = { I: '#42afe1', J: '#3b6fd8', L: '#f38927', O: '#f6d03c', S: '#51b84d', T: '#b94bc6', Z: '#eb4f65', G: '#6b7080' };
 const BASE = {
   I: [[0, 1], [1, 1], [2, 1], [3, 1]],
   J: [[0, 0], [0, 1], [1, 1], [2, 1]],
@@ -83,6 +83,33 @@ const KICKS = {
   },
 };
 
+// Quick Play: climb a tower measured in meters. Altitude rises with time and with attack
+// (lines that would be sent to an opponent), both scaled by climb speed. Attack fills the climb
+// speed bar; a full bar ranks climb speed up, an empty one ranks it down. Garbage arrives on a
+// random timer that gets shorter, bigger and messier on higher floors.
+const FLOORS = [
+  [0, 'HALL OF BEGINNINGS'], [50, 'THE HOTEL'], [150, 'THE CASINO'], [300, 'THE ARENA'],
+  [450, 'THE MUSEUM'], [650, 'ABANDONED OFFICES'], [850, 'THE LABORATORY'], [1100, 'THE CORE'],
+  [1350, 'CORRUPTION'], [1650, 'PLATFORM OF THE GODS'],
+];
+const floorAt = alt => FLOORS.filter(f => alt >= f[0]).length;
+const ATK_NONE = [0, 0, 1, 2, 4];
+const ATK_MINI = [0, 0, 1];
+const ATK_FULL = [0, 2, 4, 6];
+const ATK_COMBO = [0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5];
+const ATK_ALL_CLEAR = 10;
+const CLIMB_PASSIVE = 0.4;   // meters per second at climb speed 1
+const CLIMB_ATTACK = 2;      // meters per line of attack at climb speed 1
+const climbMult = rank => 1 + 0.25 * (rank - 1);
+const climbNeed = rank => 4 + 4 * rank;                  // attack to rank up
+const climbDecay = rank => 0.25 + 0.15 * (rank - 1);    // bar drain per second
+const GARBAGE_DELAY = 1000;  // ms before incoming garbage can enter the board
+const GARBAGE_CAP = 8;       // most garbage rows that enter after one piece
+const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const garbageInterval = f => (8 - 0.6 * (f - 1) + Math.random() * (6 - 0.4 * (f - 1))) * 1000;
+const garbageSize = f => randInt(1 + Math.floor((f - 1) / 3), 2 + Math.floor((f - 1) / 2));
+const garbageMess = f => 0.05 * (f - 1); // chance each row moves its hole
+
 // ---------- settings ----------
 const ACTIONS = [
   ['left', 'Move left'], ['right', 'Move right'], ['softDrop', 'Soft drop'], ['hardDrop', 'Hard drop'],
@@ -152,8 +179,13 @@ function newGame(m) {
     // NES mode: frame clock, fall timer, soft drop timer and points, entry delay, DAS counter
     frameAcc: 0, fall: 0, sdT: 0, push: 0, are: 0, das: 0, dasNew: 0,
     rec: m === 'sprint' ? [] : null, // per-frame snapshots for the replay video
+    // Quick Play: altitude, climb speed rank and bar, incoming garbage, time to the next garbage
+    alt: 0, rank: 1, climb: 0, pending: [], gTimer: garbageInterval(1),
   };
   $('hold').parentElement.style.display = m === 'nes' ? 'none' : '';
+  $('speedStat').style.display = m === 'quick' ? '' : 'none';
+  $('scoreLabel').textContent = m === 'quick' ? 'ALTITUDE' : 'SCORE';
+  $('levelLabel').textContent = m === 'quick' ? 'FLOOR' : 'LEVEL';
   flashes = [];
   undoStack = [];
   fillQueue();
@@ -342,6 +374,13 @@ function lock() {
     pts = NES_SCORE[n] * (G.level + 1) + G.push;
     G.push = 0;
   } else {
+    if (mode === 'quick' && n) {
+      let atk = (spin === 'full' ? ATK_FULL : spin === 'mini' ? ATK_MINI : ATK_NONE)[n];
+      if (difficult && G.b2b) atk++;
+      atk += ATK_COMBO[Math.min(G.combo + 1, ATK_COMBO.length - 1)];
+      if (G.board.every(r => r.every(c => !c))) atk += ATK_ALL_CLEAR;
+      if (atk) { lines.push(`+${atk} ATTACK`); climbAttack(atk, lines); }
+    }
     if (spin === 'full') pts = SCORE_FULL[n];
     else if (spin === 'mini') pts = SCORE_MINI[n];
     else pts = SCORE_NONE[n];
@@ -366,13 +405,15 @@ function lock() {
     const first = Math.min(G.start * 10 + 10, Math.max(100, G.start * 10 - 50));
     G.level = G.lines < first ? G.start : G.start + 1 + Math.floor((G.lines - first) / 10);
   }
-  else if (mode !== 'sprint') G.level = 1 + Math.floor(G.lines / 10);
+  else if (mode !== 'sprint' && mode !== 'quick') G.level = 1 + Math.floor(G.lines / 10);
 
   if (lines.length) popup(lines);
   G.piece = null;
 
   if (mode === 'sprint' && G.lines >= 40) { endGame(true); return; }
   if (lockOut && !n) { endGame(false); return; }
+  // garbage waits while you keep clearing lines
+  if (mode === 'quick' && !n && !takeGarbage()) { endGame(false); return; }
   if (mode === 'nes') {
     // entry delay: 10 frames in the bottom two rows, +2 per 4 rows higher, plus the line clear animation
     const h = ROWS - 1 - p.y;
@@ -388,6 +429,61 @@ function popup(lines) {
   el.classList.remove('pop');
   void el.offsetWidth;
   el.classList.add('pop');
+}
+
+// ---------- quick play ----------
+// a new floor is announced in msgs when given (the line clear popup), else in its own popup
+function climb(meters, msgs) {
+  const before = floorAt(G.alt);
+  G.alt += meters;
+  G.level = floorAt(G.alt);
+  if (G.level === before) return;
+  const m = [`FLOOR ${G.level}`, FLOORS[G.level - 1][1]];
+  if (msgs) msgs.unshift(...m); else popup(m);
+}
+
+// attack cancels incoming garbage first, and all of it lifts you and fills the climb speed bar
+function climbAttack(atk, msgs) {
+  climb(atk * CLIMB_ATTACK * climbMult(G.rank), msgs);
+  let left = atk;
+  while (left && G.pending.length) {
+    const e = G.pending[0], k = Math.min(left, e.lines);
+    e.lines -= k; left -= k;
+    if (!e.lines) G.pending.shift();
+  }
+  G.climb += atk;
+  while (G.climb >= climbNeed(G.rank)) { G.climb -= climbNeed(G.rank); G.rank++; }
+}
+
+function updateQuick(dt) {
+  climb(dt / 1000 * CLIMB_PASSIVE * climbMult(G.rank));
+  G.climb -= dt / 1000 * climbDecay(G.rank);
+  if (G.climb < 0) {
+    if (G.rank > 1) { G.rank--; G.climb = climbNeed(G.rank) / 2; }
+    else G.climb = 0;
+  }
+  for (const e of G.pending) e.t -= dt;
+  G.gTimer -= dt;
+  if (G.gTimer <= 0) {
+    G.pending.push({ lines: garbageSize(G.level), hole: randInt(0, COLS - 1), t: GARBAGE_DELAY });
+    G.gTimer = garbageInterval(G.level);
+  }
+}
+
+// raise garbage that finished its delay into the board; false when it pushes blocks out the top
+function takeGarbage() {
+  let cap = GARBAGE_CAP;
+  while (cap && G.pending.length && G.pending[0].t <= 0) {
+    const e = G.pending[0];
+    for (; cap && e.lines; cap--, e.lines--) {
+      if (G.board[0].some(Boolean)) return false;
+      if (Math.random() < garbageMess(G.level)) e.hole = (e.hole + randInt(1, COLS - 1)) % COLS;
+      G.board.shift();
+      G.board.push(Array.from({ length: COLS }, (_, x) => x === e.hole ? 0 : 'G'));
+    }
+    if (!e.lines) G.pending.shift();
+  }
+  return true;
 }
 
 // ---------- game flow ----------
@@ -414,6 +510,11 @@ function endGame(win) {
     if (!pb[mode] || G.score > pb[mode]) { pb[mode] = G.score; newPB = true; }
     title = win ? 'TIME!' : mode === 'nes' ? 'GAME OVER' : 'TOPPED OUT';
     body = `<b>${G.score.toLocaleString()}</b><br>${G.lines} lines · level ${G.level} · ${pps} PPS`;
+  } else if (mode === 'quick') {
+    if (!pb.quick || G.alt > pb.quick) { pb.quick = G.alt; newPB = true; }
+    title = 'TOPPED OUT';
+    body = `<b>${Math.floor(G.alt).toLocaleString()} m</b><br>floor ${G.level} · ${FLOORS[G.level - 1][1]}` +
+      `<br>${G.lines} lines · ${pps} PPS<br>${fmtTime(G.time)}`;
   } else {
     title = 'TOPPED OUT';
     body = `<b>${G.score.toLocaleString()}</b><br>${G.lines} lines · level ${G.level}<br>${fmtTime(G.time)}`;
@@ -439,6 +540,7 @@ function showMenu() {
   $('pbs').innerHTML =
     (pb.sprint ? `40 LINES best: ${fmtTime(pb.sprint)}<br>` : '') +
     (pb.blitz ? `BLITZ best: ${pb.blitz.toLocaleString()}<br>` : '') +
+    (pb.quick ? `QUICK PLAY best: ${Math.floor(pb.quick).toLocaleString()} m<br>` : '') +
     (pb.nes ? `NES best: ${pb.nes.toLocaleString()}` : '');
   showOverlay('menu');
 }
@@ -535,6 +637,7 @@ function update(dt) {
 
   G.time += dt;
   if (mode === 'blitz' && G.time >= 120000) { G.time = 120000; endGame(true); return; }
+  if (mode === 'quick') updateQuick(dt);
 
   // DAS / ARR
   if (G.dasDir) {
@@ -643,6 +746,7 @@ function viewOf() {
     },
     flashes: flashes.map(f => ({ ...f })),
     hold: G.hold, holdUsed: G.holdUsed, queue: G.queue.slice(0, mode === 'nes' ? 1 : 5),
+    garbage: G.pending.map(e => ({ lines: e.lines, ready: e.t <= 0 })),
   };
 }
 
@@ -684,6 +788,15 @@ function drawBoard(c, v) {
     c.fillStyle = `rgba(255,255,255,${0.7 * (1 - f.t / 250)})`;
     c.fillRect(0, (f.row - VIS) * CELL, 300, CELL);
   }
+  // incoming garbage meter along the left edge, oldest at the bottom; red once it can enter
+  let gy = 600;
+  for (const g of v.garbage || []) {
+    const h = Math.min(g.lines * CELL, gy);
+    if (h <= 0) break;
+    gy -= h;
+    c.fillStyle = g.ready ? '#ff3b4f' : '#f3a33a';
+    c.fillRect(0, gy + 1, 5, h - 2);
+  }
 }
 
 function drawMini(ctx, w, h, types, dim, table = rotTable()) {
@@ -702,8 +815,12 @@ function updateHUD() {
   if (!G) return;
   $('time').textContent = mode === 'blitz' ? fmtTime(Math.max(0, 120000 - G.time)) : fmtTime(G.time);
   $('lines').textContent = mode === 'sprint' ? Math.max(0, 40 - G.lines) : G.lines;
-  $('score').textContent = G.score.toLocaleString();
+  $('score').textContent = mode === 'quick' ? `${Math.floor(G.alt).toLocaleString()} m` : G.score.toLocaleString();
   $('level').textContent = G.level;
+  if (mode === 'quick') {
+    $('speed').textContent = `${G.rank} · ×${climbMult(G.rank).toFixed(2)}`;
+    $('climbBar').style.width = `${Math.min(100, G.climb / climbNeed(G.rank) * 100)}%`;
+  }
   $('pieces').textContent = G.pieces;
   $('pps').textContent = (G.time > 0 ? G.pieces / (G.time / 1000) : 0).toFixed(2);
 }

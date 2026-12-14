@@ -13,8 +13,9 @@
     <div class="panel stats">
       <div class="stat big"><span class="label">TIME</span><span id="time">0:00.000</span></div>
       <div class="stat"><span class="label" id="goalLabel">LINES</span><span id="lines">0</span></div>
-      <div class="stat"><span class="label">SCORE</span><span id="score">0</span></div>
-      <div class="stat"><span class="label">LEVEL</span><span id="level">1</span></div>
+      <div class="stat"><span class="label" id="scoreLabel">SCORE</span><span id="score">0</span></div>
+      <div class="stat"><span class="label" id="levelLabel">LEVEL</span><span id="level">1</span></div>
+      <div class="stat" id="speedStat" style="display: none"><span class="label">CLIMB SPEED</span><span id="speed">1</span><div class="climbbar"><i id="climbBar"></i></div></div>
       <div class="stat"><span class="label">PIECES</span><span id="pieces">0</span></div>
       <div class="stat"><span class="label">PPS</span><span id="pps">0.00</span></div>
     </div>
@@ -30,6 +31,7 @@
       <button data-mode="sprint">40 LINES<small>Clear 40 lines as fast as you can</small></button>
       <button data-mode="blitz">BLITZ<small>Highest score in 2 minutes</small></button>
       <button data-mode="zen">ZEN<small>Endless, no pressure</small></button>
+      <button data-mode="quick">QUICK PLAY<small>Climb the tower · garbage arrives at random</small></button>
       <button data-mode="nes">NES<small>Classic NES rules · start at level <span class="nesLevelV"></span></small></button>
       <label class="startlvl">
         <span>NES START LEVEL</span><b class="nesLevelV"></b>
